@@ -1,13 +1,5 @@
-const { initFirebase, methodGuard } = require("../firebase-helper");
 
-const PACKAGES = {
-  "Lead Generation": 460,
-  "Commission Skill": 400,
-  "Data Entry": 488,
-  "Video Editing": 500,
-  "Freelancing": 350,
-  "Content Creation": 300
-};
+const { initFirebase, methodGuard } = require("../firebase-helper");
 
 function generateUserID() {
   return "IDWP" + Math.floor(100000 + Math.random() * 900000);
@@ -41,11 +33,6 @@ module.exports = async function handler(req, res) {
       req.body?.whatsappNumber || req.body?.whatsapp || mobile
     ).trim();
 
-    const referral = String(
-      req.body?.referralId || req.body?.referral || ""
-    ).trim().toUpperCase();
-
-    const packageName = String(req.body?.package || "").trim();
     const password = String(req.body?.password || "");
 
     const mobileNormalized = normalizeMobile(mobile);
@@ -86,20 +73,6 @@ module.exports = async function handler(req, res) {
       });
     }
 
-    if (!PACKAGES[packageName]) {
-      return res.status(400).json({
-        success: false,
-        error: "Please select a valid package."
-      });
-    }
-
-    if (!referral) {
-      return res.status(400).json({
-        success: false,
-        error: "Please enter a valid referral ID."
-      });
-    }
-
     const admin = initFirebase();
     const auth = admin.auth();
     const db = admin.firestore();
@@ -112,7 +85,6 @@ module.exports = async function handler(req, res) {
         success: false,
         error: "This email is already registered with IDWP."
       });
-
     } catch (error) {
       if (error.code !== "auth/user-not-found") {
         throw error;
@@ -130,20 +102,6 @@ module.exports = async function handler(req, res) {
       return res.status(409).json({
         success: false,
         error: "This mobile number is already registered with IDWP."
-      });
-    }
-
-    // Validate referral ID
-    const referralSnap = await db
-      .collection("users")
-      .where("userID", "==", referral)
-      .limit(1)
-      .get();
-
-    if (referralSnap.empty) {
-      return res.status(400).json({
-        success: false,
-        error: "Referral ID is invalid. Please check it and try again."
       });
     }
 
@@ -187,46 +145,23 @@ module.exports = async function handler(req, res) {
         uid: authUser.uid,
         userID,
         name,
-
         mobile: mobileNormalized,
         mobileNormalized,
         whatsapp: whatsappNormalized,
-
         email,
-        referral,
-
-        package: packageName,
-        packagePrice: PACKAGES[packageName],
-
-        // Package activates only after verified payment
-        packageActive: false,
-
+        accountType: "worker",
+        profileStatus: "new",
+        skills: [],
+        availability: "not_set",
         earnings: 0,
         workEarnings: 0,
-        referralEarnings: 0,
-
-        pending: 0,
-        pendingReferralCommission: 0,
-        availableReferralCommission: 0,
-
-        referralCommissionAvailableAt: null,
-        nextReferralPayoutAt: null,
-
-        directReferralCount: 0,
-        level: 0,
-        referralCommissionRate: 0.20,
-
-        freePackageEligible: false,
-        freePackageClaimed: false,
-
+        pendingWorkEarnings: 0,
         emailVerified: false,
         registrationEmailVerified: false,
         registrationLinkVerified: false,
-
         createdAt: admin.firestore.FieldValue.serverTimestamp(),
         updatedAt: admin.firestore.FieldValue.serverTimestamp()
       });
-
     } catch (error) {
       await auth.deleteUser(authUser.uid);
       createdUid = null;
@@ -240,7 +175,7 @@ module.exports = async function handler(req, res) {
       name,
       email,
       whatsapp: whatsappNormalized,
-      package: packageName
+      accountType: "worker"
     });
 
   } catch (error) {
@@ -274,3 +209,4 @@ module.exports = async function handler(req, res) {
     });
   }
 };
+        
