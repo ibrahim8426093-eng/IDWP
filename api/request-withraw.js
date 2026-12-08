@@ -1,114 +1,122 @@
+
 const { initFirebase, methodGuard } = require("../firebase-helper");
 
 module.exports = async function handler(req, res) {
   if (methodGuard(req, res)) return;
 
   try {
-    // Verify logged-in user
-    const authHeader = req.headers.authorization || "";
-    const match = authHeader.match(/^Bearer\s+(.+)$/i);
-
-    if (!match) {
-      return res.status(401).json({
-        success: false,
-        message: "Please log in again."
-      });
-    }
+    const match = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i);
+    if (!match) return res.status(401).json({ success: false, error: "Please log in again." });
 
     const admin = initFirebase();
-    const db = admin.firestore();
-    const FieldValue = admin.firestore.FieldValue;
-
     const decoded = await admin.auth().verifyIdToken(match[1]);
-    const uid = decoded.uid;
+    const db = admin.firestore();
 
     const amount = Number(req.body?.amount);
     const upiId = String(req.body?.upiId || "").trim();
 
-    // Validate amount
     if (!Number.isSafeInteger(amount) || amount < 100) {
-      return res.status(400).json({
-        success: false,
-        message: "Minimum withdrawal amount is ₹100."
-      });
+      return res.status(400).json({ success: false, error: "Minimum withdrawal amount is ₹100." });
     }
 
-    // Validate UPI ID
-    if (!/^[a-zA-Z0-9._-]{2,}@[a-zA-Z]{2,}$/.test(upiId)) {
-      return res.status(400).json({
-        success: false,
-        message: "Please enter a valid UPI ID."
-      });
+    if (!/^[A-Za-z0-9._-]{2,}@[A-Za-z]{2,}$/.test(upiId)) {
+      return res.status(400).json({ success: false, error: "Please enter a valid UPI ID." });
     }
 
-    const userRef = db.collection("users").doc(uid);
-
-    // Generate ONE ID for all records
     const requestRef = db.collection("withdrawalRequests").doc();
     const withdrawalRef = db.collection("withdrawals").doc(requestRef.id);
-    const historyRef = userRef.collection("withdrawals").doc(requestRef.id);
+    const userHistoryRef = db.collection("users").doc(decoded.uid)
+      .collection("withdrawals").doc(requestRef.id);
 
-    await db.runTransaction(async (tx) => {
-      const userSnap = await tx.get(userRef);
+    const ledgerQuery = db.collection("workEarnings")
+      .where("uid", "==", decoded.uid)
+      .where("status", "==", "available");
 
-      if (!userSnap.exists) {
-        throw new Error("USER_NOT_FOUND");
+    await db.runTransaction(async tx => {
+      const ledgerSnap = await tx.get(ledgerQuery);
+      const eligible = [];
+      let available = 0;
+
+      ledgerSnap.forEach(doc => {
+        const x = doc.data() || {};
+        const value = Number(x.amount || 0);
+
+        if (x.approved === true && Number.isSafeInteger(value) && value > 0) {
+          eligible.push({ ref: doc.ref, amount: value });
+          available += value;
+        }
+      });
+
+      if (available < amount) throw new Error("INSUFFICIENT_WORK_BALANCE");
+
+      let remaining = amount;
+      const allocations = [];
+
+      for (const item of eligible) {
+        if (remaining <= 0) break;
+
+        const take = Math.min(item.amount, remaining);
+        allocations.push({
+          ref: item.ref,
+          originalAmount: item.amount,
+          take
+        });
+        remaining -= take;
       }
 
-      const user = userSnap.data();
+      if (remaining !== 0) throw new Error("INSUFFICIENT_WORK_BALANCE");
 
-      const earnings = Number(user.earnings ?? user.totalEarnings ?? 0);
-      const withdrawn = Number(user.withdrawn || 0);
-      const pendingWithdrawal = Number(user.pendingWithdrawal || 0);
-      const pendingReferral = Number(user.pendingReferralCommission || 0);
+      const now = admin.firestore.FieldValue.serverTimestamp();
 
-      if (
-        !Number.isFinite(earnings) ||
-        !Number.isFinite(withdrawn) ||
-        !Number.isFinite(pendingWithdrawal) ||
-        !Number.isFinite(pendingReferral)
-      ) {
-        throw new Error("INVALID_BALANCE");
-      }
-
-      // Match wallet display calculation
-      const available = Math.max(
-        0,
-        earnings - withdrawn - pendingWithdrawal - pendingReferral
-      );
-
-      if (available < amount) {
-        throw new Error("INSUFFICIENT_BALANCE");
-      }
-
-      const requestData = {
-        uid,
+      const base = {
+        uid: decoded.uid,
         amount,
         upiId,
         status: "pending",
-        paymentProvider: "NOT_YET_PROCESSED",
-        createdAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp()
+        paymentProvider: "MANUAL_REVIEW_REQUIRED",
+        createdAt: now,
+        updatedAt: now
       };
 
-      // Reserve amount until rejection or payment completion
-      tx.update(userRef, {
-        pendingWithdrawal: FieldValue.increment(amount)
+      tx.set(requestRef, base);
+      tx.set(withdrawalRef, base);
+      tx.set(userHistoryRef, base);
+
+      allocations.forEach(a => {
+        if (a.take === a.originalAmount) {
+          tx.update(a.ref, {
+            status: "withdrawal_pending",
+            withdrawalId: requestRef.id,
+            reservedAt: now,
+            updatedAt: now
+          });
+        } else {
+          const reservedRef = db.collection("workEarnings").doc();
+
+          tx.update(a.ref, {
+            amount: a.originalAmount - a.take,
+            updatedAt: now
+          });
+
+          tx.set(reservedRef, {
+            uid: decoded.uid,
+            projectId: "",
+            projectTitle: "Reserved withdrawal allocation",
+            amount: a.take,
+            status: "withdrawal_pending",
+            approved: true,
+            withdrawalId: requestRef.id,
+            sourceEarningId: a.ref.id,
+            createdAt: now,
+            updatedAt: now
+          });
+        }
       });
-
-      // Main request
-      tx.set(requestRef, requestData);
-
-      // Payout status endpoint reads this
-      tx.set(withdrawalRef, requestData);
-
-      // Withdrawal history screen reads this
-      tx.set(historyRef, requestData);
     });
 
     return res.status(200).json({
       success: true,
-      message: "Withdrawal request submitted successfully.",
+      message: "Withdrawal request submitted for manual review.",
       requestId: requestRef.id,
       status: "pending"
     });
@@ -116,30 +124,16 @@ module.exports = async function handler(req, res) {
   } catch (error) {
     console.error("request-withdrawal error:", error);
 
-    if (error.message === "USER_NOT_FOUND") {
-      return res.status(404).json({
-        success: false,
-        message: "User account not found."
-      });
-    }
-
-    if (error.message === "INSUFFICIENT_BALANCE") {
+    if (error.message === "INSUFFICIENT_WORK_BALANCE") {
       return res.status(400).json({
         success: false,
-        message: "Insufficient available balance."
-      });
-    }
-
-    if (error.message === "INVALID_BALANCE") {
-      return res.status(400).json({
-        success: false,
-        message: "Your wallet balance data is invalid. Please contact support."
+        error: "Insufficient approved project earnings. Referral or package balances cannot be withdrawn."
       });
     }
 
     return res.status(500).json({
       success: false,
-      message: "Unable to submit withdrawal request."
+      error: "Unable to submit withdrawal request."
     });
   }
 };
